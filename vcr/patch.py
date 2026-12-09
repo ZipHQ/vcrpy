@@ -268,7 +268,41 @@ class CassettePatcherBuilder:
             from .stubs import requests_stubs
         except ImportError:  # pragma: no cover
             return ()
-        return self._urllib3_patchers(cpool, conn, requests_stubs)
+        return itertools.chain(
+            self._urllib3_patchers(cpool, conn, requests_stubs),
+            self._advocate_patchers(),
+        )
+
+    def _advocate_patchers(self):
+        """Patch advocate's pools, which set their own ``ConnectionCls``.
+
+        advocate is an SSRF-protecting wrapper around requests, so it is
+        recorded as part of the requests patcher.
+        """
+        try:
+            import advocate.connectionpool as advocate_cpool
+
+            from .stubs import advocate_stubs
+        except ImportError:
+            return ()
+
+        mock_triples = ()
+        connection_removers = []
+        for pool_class, stub in (
+            (advocate_cpool.ValidatingHTTPConnectionPool, advocate_stubs.VCRAdvocateHTTPConnection),
+            (advocate_cpool.ValidatingHTTPSConnectionPool, advocate_stubs.VCRAdvocateHTTPSConnection),
+        ):
+            connection_remover = ConnectionRemover(self._get_cassette_subclass(stub))
+            connection_removers.append(connection_remover)
+            mock_triples += (
+                (pool_class, "ConnectionCls", stub),
+                (pool_class, "_new_conn", self._patched_new_conn(pool_class, connection_remover)),
+            )
+
+        return itertools.chain(
+            self._build_patchers_from_mock_triples(mock_triples),
+            connection_removers,
+        )
 
     @_build_patchers_from_mock_triples_decorator
     def _boto3(self):
