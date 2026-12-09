@@ -2,7 +2,7 @@
 
 import json
 import logging
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from email.message import Message
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from io import BytesIO
@@ -216,9 +216,36 @@ class VCRHTTPResponse(HTTPResponse):
                 break
 
 
+# Options urllib3 2's HTTPConnection.request accepts that decide how its response
+# is read. chunked isn't one: the body vcrpy sends is already joined into bytes.
+_URLLIB3_RESPONSE_OPTIONS = ("preload_content", "decode_content", "enforce_content_length")
+
+
 class VCRConnection:
     # A reference to the cassette that's currently being patched in
     cassette = None
+
+    def _reset_context(self):
+        """Return a context manager that avoids super() recursion on real connections.
+
+        force_reset() temporarily unpatches HTTP classes process-wide only because
+        replacing http.client or urllib3.connection module globals breaks super()
+        calls inside the real connection classes. When neither set of module
+        globals is patched, force_reset() is unnecessary and returning
+        nullcontext() avoids process-wide unpatching races across concurrent
+        threads/tasks.
+        """
+        if not getattr(self.cassette, "patch_urllib3_globals", True) and "httplib" in getattr(
+            self.cassette,
+            "skip_patchers",
+            (),
+        ):
+            return nullcontext()
+        # Fallback for default cassettes where module globals are patched.
+        # Imported here to avoid circular import.
+        from vcr.patch import force_reset
+
+        return force_reset()
 
     def _port_postfix(self):
         """
@@ -254,9 +281,30 @@ class VCRConnection:
         prefix = f"{self._protocol}://{self._real_host()}{self._port_postfix()}"
         return uri.replace(prefix, "", 1)
 
+    def _flush_deferred_connect(self):
+        """Open the real connection if connect() put it off earlier.
+
+        connect() can run before the request is known, so it waits rather than
+        open a socket that playback would never use. Call this once the request
+        is known to go out to the network.
+        """
+        if self.__dict__.get("_deferred_connect"):
+            args, kwargs = self._deferred_connect
+            self._deferred_connect = None
+            self.real_connection.connect(*args, **kwargs)
+
     def request(self, method, url, body=None, headers=None, *args, **kwargs):
         """Persist the request metadata in self._vcr_request"""
+        if not getattr(self.cassette, "is_active", True):
+            self._passthrough = True
+            with self._reset_context():
+                return self.real_connection.request(method, url, body, headers or {}, *args, **kwargs)
+        self._passthrough = False
         self._vcr_request = Request(method=method, uri=self._uri(url), body=body, headers=headers or {})
+        # urllib3 2 passes options here that shape the response it builds, such as
+        # preload_content=False for a streamed response. Keep them for requests
+        # that before_record_request drops, which get the real response.
+        self._vcr_response_options = {key: kwargs[key] for key in _URLLIB3_RESPONSE_OPTIONS if key in kwargs}
         log.debug(f"Got {self._vcr_request}")
 
         # Note: The request may not actually be finished at this point, so
@@ -272,10 +320,19 @@ class VCRConnection:
         to start building up a request.  Usually followed by a bunch
         of putheader() calls.
         """
+        if not getattr(self.cassette, "is_active", True):
+            self._passthrough = True
+            with self._reset_context():
+                return self.real_connection.putrequest(method, url, *args, **kwargs)
+        self._passthrough = False
         self._vcr_request = Request(method=method, uri=self._uri(url), body="", headers={})
+        self._vcr_response_options = {}
         log.debug(f"Got {self._vcr_request}")
 
     def putheader(self, header, *values):
+        if getattr(self, "_passthrough", False):
+            with self._reset_context():
+                return self.real_connection.putheader(header, *values)
         self._vcr_request.headers[header] = values
 
     def send(self, data):
@@ -284,24 +341,35 @@ class VCRConnection:
         body of the request.  So if that happens, let's just append the data
         onto the most recent request in the cassette.
         """
+        if getattr(self, "_passthrough", False):
+            with self._reset_context():
+                return self.real_connection.send(data)
         self._vcr_request.body = self._vcr_request.body + data if self._vcr_request.body else data
 
     def close(self):
         # Note: the real connection will only close if it's open, so
         # no need to check that here.
+        self._passthrough = False
         self.real_connection.close()
 
-    def endheaders(self, message_body=None):
+    def endheaders(self, message_body=None, *args, **kwargs):
         """
         Normally, this would actually send the request to the server.
         We are not sending the request until getting the response,
         so bypass this part and just append the message body, if any.
         """
+        if getattr(self, "_passthrough", False):
+            with self._reset_context():
+                return self.real_connection.endheaders(message_body, *args, **kwargs)
         if message_body is not None:
             self._vcr_request.body = message_body
 
     def getresponse(self, _=False, **kwargs):
         """Retrieve the response"""
+        if getattr(self, "_passthrough", False):
+            self._passthrough = False
+            with self._reset_context():
+                return self.real_connection.getresponse(**kwargs)
         # Check to see if the cassette has a response for this request. If so,
         # then return it
         if self.cassette.can_play_response_for(self._vcr_request):
@@ -309,7 +377,8 @@ class VCRConnection:
             response = self.cassette.play_response(self._vcr_request)
             return VCRHTTPResponse(response, self._vcr_request.uri)
         else:
-            if self.cassette.write_protected and self.cassette.filter_request(self._vcr_request):
+            recordable = self.cassette.filter_request(self._vcr_request)
+            if self.cassette.write_protected and recordable:
                 raise CannotOverwriteExistingCassetteException(
                     cassette=self.cassette,
                     failed_request=self._vcr_request,
@@ -319,21 +388,21 @@ class VCRConnection:
             # and return it.
 
             log.info(f"{self._vcr_request} not in cassette, sending to real server")
-            # This is imported here to avoid circular import.
-            # TODO(@IvanMalison): Refactor to allow normal import.
-            from vcr.patch import force_reset
-
-            with force_reset():
-                if self.__dict__.get("_deferred_connect"):
-                    args, kwargs = self._deferred_connect
-                    self._deferred_connect = None
-                    self.real_connection.connect(*args, **kwargs)
+            options = {} if recordable else self.__dict__.get("_vcr_response_options", {})
+            with self._reset_context():
+                self._flush_deferred_connect()
                 self.real_connection.request(
                     method=self._vcr_request.method,
                     url=self._url(self._vcr_request.uri),
                     body=self._vcr_request.body_bytes,
                     headers=self._vcr_request.headers,
+                    **options,
                 )
+
+            if not recordable:
+                # before_record_request dropped it, so nothing will be recorded:
+                # hand back the real response without reading its body.
+                return self.real_connection.getresponse()
 
             # get the response
             response = self.real_connection.getresponse()
@@ -358,6 +427,9 @@ class VCRConnection:
         Only pass to the baseclass if we don't have a recorded response
         and are not write-protected.
         """
+        if not getattr(self.cassette, "is_active", True):
+            with self._reset_context():
+                return self.real_connection.connect(*args, **kwargs)
 
         if not hasattr(self, "_vcr_request"):
             # The request isn't known yet, so we can't tell whether it will be
@@ -374,9 +446,7 @@ class VCRConnection:
             # Cassette is write-protected, don't actually connect
             return
 
-        from vcr.patch import force_reset
-
-        with force_reset():
+        with self._reset_context():
             return self.real_connection.connect(*args, **kwargs)
 
         self._sock = VCRFakeSocket()
@@ -398,11 +468,10 @@ class VCRConnection:
         # need to temporarily reset here because the real connection
         # inherits from the thing that we are mocking out.  Take out
         # the reset if you want to see what I mean :)
-        from vcr.patch import force_reset
-
-        with force_reset():
+        with self._reset_context():
             self.real_connection = self._baseclass(*args, **kwargs)
 
+        self._passthrough = False
         self._sock = None
 
     def __setattr__(self, name, value):

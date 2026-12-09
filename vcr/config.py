@@ -56,6 +56,8 @@ class VCR:
         before_save_interaction=None,
         after_load_interaction=None,
         skip_patchers=(),
+        patch_urllib3_globals=True,
+        is_active=True,
     ):
         self.serializer = serializer
         self.match_on = match_on
@@ -95,6 +97,8 @@ class VCR:
         self.before_save_interaction = before_save_interaction
         self.after_load_interaction = after_load_interaction
         self.skip_patchers = validate_skip_patchers(skip_patchers)
+        self.patch_urllib3_globals = patch_urllib3_globals
+        self.is_active = is_active
 
     def _get_serializer(self, serializer_name):
         try:
@@ -172,6 +176,8 @@ class VCR:
             "before_save_interaction": kwargs.get("before_save_interaction", self.before_save_interaction),
             "after_load_interaction": kwargs.get("after_load_interaction", self.after_load_interaction),
             "skip_patchers": kwargs.get("skip_patchers", self.skip_patchers),
+            "patch_urllib3_globals": kwargs.get("patch_urllib3_globals", self.patch_urllib3_globals),
+            "is_active": kwargs.get("is_active", self.is_active),
         }
         path = kwargs.get("path")
         if path:
