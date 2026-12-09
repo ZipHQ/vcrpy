@@ -351,6 +351,9 @@ def _recordable_data(data):
 def vcr_request(cassette, real_request):
     @functools.wraps(real_request)
     async def new_request(self, method, url, **kwargs):
+        if not getattr(cassette, "is_active", True):
+            return await real_request(self, method, url, **kwargs)
+
         headers = kwargs.get("headers")
         auth = kwargs.get("auth")
         headers = self._prepare_headers(headers)

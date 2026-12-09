@@ -112,6 +112,9 @@ def _play_responses(cassette, vcr_request, httpx):
 
 
 async def _vcr_handle_async_request(cassette, real_handle_async_request, self, real_request, httpx):
+    if not getattr(cassette, "is_active", True):
+        return await real_handle_async_request(self, real_request)
+
     # Reading the request stream consumes the iterator, so we need to restore it afterwards
     real_request_body = b"".join([part async for part in real_request.stream])
     real_request.stream = httpx.ByteStream(real_request_body)
@@ -120,6 +123,10 @@ async def _vcr_handle_async_request(cassette, real_handle_async_request, self, r
 
     if vcr_response:
         return vcr_response
+
+    if not cassette.filter_request(vcr_request):
+        # before_record_request dropped it, so leave the response stream unread.
+        return await real_handle_async_request(self, real_request)
 
     real_response = await real_handle_async_request(self, real_request)
     try:
@@ -151,6 +158,9 @@ def vcr_handle_async_request(cassette, real_handle_async_request, httpx):
 
 
 def _vcr_handle_request(cassette, real_handle_request, self, real_request, httpx):
+    if not getattr(cassette, "is_active", True):
+        return real_handle_request(self, real_request)
+
     # Reading the request stream consumes the iterator, so we need to restore it afterwards
     real_request_body = b"".join(real_request.stream)
     real_request.stream = httpx.ByteStream(real_request_body)
@@ -159,6 +169,10 @@ def _vcr_handle_request(cassette, real_handle_request, self, real_request, httpx
 
     if vcr_response:
         return vcr_response
+
+    if not cassette.filter_request(vcr_request):
+        # before_record_request dropped it, so leave the response stream unread.
+        return real_handle_request(self, real_request)
 
     real_response = real_handle_request(self, real_request)
     try:

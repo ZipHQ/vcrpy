@@ -8,7 +8,7 @@ import logging
 import queue
 from unittest import mock
 
-from .stubs import VCRHTTPConnection, VCRHTTPSConnection
+from .stubs import VCRConnection, VCRHTTPConnection, VCRHTTPSConnection
 
 log = logging.getLogger(__name__)
 # Save some of the original types for the purposes of unpatching
@@ -253,7 +253,10 @@ class CassettePatcherBuilder:
         bases = (base_class,)
         if not issubclass(base_class, object):  # Check for old style class
             bases += (object,)
-        return type(f"{base_class.__name__}{self._cassette._path}", bases, {"cassette": self._cassette})
+        # A proxy cassette's _path follows whichever cassette is active, so it can
+        # offer a stable _patch_name for the classes that outlive that cassette.
+        name = getattr(self._cassette, "_patch_name", None) or self._cassette._path
+        return type(f"{base_class.__name__}{name}", bases, {"cassette": self._cassette})
 
     @_build_patchers_from_mock_triples_decorator
     def _httplib(self):
@@ -280,6 +283,16 @@ class CassettePatcherBuilder:
             log.debug("Patching boto3 cpool with %s", cpool)
             yield cpool.AWSHTTPConnectionPool, "ConnectionCls", boto3_stubs.VCRRequestsHTTPConnection
             yield cpool.AWSHTTPSConnectionPool, "ConnectionCls", boto3_stubs.VCRRequestsHTTPSConnection
+            yield (
+                cpool.AWSHTTPConnectionPool,
+                "_make_request",
+                self._patched_make_request(cpool.AWSHTTPConnectionPool),
+            )
+            yield (
+                cpool.AWSHTTPSConnectionPool,
+                "_make_request",
+                self._patched_make_request(cpool.AWSHTTPSConnectionPool),
+            )
 
     def _patched_get_conn(self, connection_pool_class, connection_class_getter):
         get_conn = connection_pool_class._get_conn
@@ -316,6 +329,25 @@ class CassettePatcherBuilder:
             return new_connection
 
         return patched_new_conn
+
+    def _patched_make_request(self, connection_pool_class):
+        make_request = connection_pool_class._make_request
+        cassette = self._cassette
+
+        @functools.wraps(make_request)
+        def patched_make_request(pool, connection, *args, **kwargs):
+            if (
+                not getattr(cassette, "is_active", True)
+                and isinstance(connection, VCRConnection)
+                and connection.cassette is cassette
+            ):
+                # When urllib3's module globals are patched, the real connection's
+                # super() calls need them restored, just as for an active cassette.
+                with connection._reset_context():
+                    return make_request(pool, connection.real_connection, *args, **kwargs)
+            return make_request(pool, connection, *args, **kwargs)
+
+        return patched_make_request
 
     def _urllib3(self):
         try:
@@ -538,13 +570,22 @@ class CassettePatcherBuilder:
                 return False
             return real_is_connection_dropped(real_connection)
 
-        mock_triples = (
-            (conn, "VerifiedHTTPSConnection", stubs.VCRRequestsHTTPSConnection),
-            (conn, "HTTPConnection", stubs.VCRRequestsHTTPConnection),
-            (conn, "HTTPSConnection", stubs.VCRRequestsHTTPSConnection),
+        mock_triples = ()
+        if getattr(self._cassette, "patch_urllib3_globals", True):
+            mock_triples += (
+                (conn, "VerifiedHTTPSConnection", stubs.VCRRequestsHTTPSConnection),
+                (conn, "HTTPConnection", stubs.VCRRequestsHTTPConnection),
+                (conn, "HTTPSConnection", stubs.VCRRequestsHTTPSConnection),
+            )
+        mock_triples += (
             (cpool, "is_connection_dropped", is_connection_dropped),
             (cpool.HTTPConnectionPool, "ConnectionCls", stubs.VCRRequestsHTTPConnection),
             (cpool.HTTPSConnectionPool, "ConnectionCls", stubs.VCRRequestsHTTPSConnection),
+            (
+                cpool.HTTPConnectionPool,
+                "_make_request",
+                self._patched_make_request(cpool.HTTPConnectionPool),
+            ),
         )
         # These handle making sure that sessions only use the
         # connections of the appropriate type.

@@ -15,6 +15,7 @@ from .matchers import get_matchers_results, method, requests_match, uri
 from .patch import CassettePatcherBuilder, validate_skip_patchers
 from .persisters.filesystem import CassetteDecodeError, CassetteNotFoundError, FilesystemPersister
 from .record_mode import RecordMode
+from .serialize import serialize
 from .serializers import yamlserializer
 from .util import partition_dict
 
@@ -191,6 +192,8 @@ class Cassette:
         before_save_interaction=None,
         after_load_interaction=None,
         skip_patchers=(),
+        patch_urllib3_globals=True,
+        is_active=True,
     ):
         self._persister = persister or FilesystemPersister
         self._path = path
@@ -214,6 +217,8 @@ class Cassette:
             self._before_save_interaction.append(hide)
             self._after_load_interaction.insert(0, restore)
         self.skip_patchers = validate_skip_patchers(skip_patchers)
+        self.patch_urllib3_globals = patch_urllib3_globals
+        self._is_active = is_active
 
         # self.data is the list of (req, resp) tuples
         self.data = []
@@ -250,6 +255,22 @@ class Cassette:
     @property
     def responses(self):
         return [response for (request, response) in self.data]
+
+    @property
+    def is_active(self):
+        """Whether this cassette intercepts requests.
+
+        Accepts either a bool or a zero-argument predicate callable (for
+        example, checking a ContextVar or runtime flag). When False, patched
+        HTTP clients bypass vcrpy without buffering request or response bodies
+        into memory. Subclasses or proxy cassettes may also override this
+        property directly.
+        """
+        return bool(self._is_active()) if callable(self._is_active) else bool(self._is_active)
+
+    @is_active.setter
+    def is_active(self, value):
+        self._is_active = value
 
     @property
     def write_protected(self):
@@ -420,27 +441,32 @@ class Cassette:
         ]
         return kept + recorded
 
-    def _save(self, force=False):
+    def _drops_unused_requests(self):
+        return (
+            self.record_mode != RecordMode.ALL
+            and self.drop_unused_requests
+            and len(self._played_interactions) < len(self._old_interactions)
+        )
+
+    def _cassette_dict_to_save(self):
+        """The interactions a save writes, before the save hooks run."""
         if self.record_mode == RecordMode.ALL:
-            if force or self.dirty:
-                interactions = self._rerecorded_interactions()
-                cassete_dict = {
-                    "requests": [request for request, _ in interactions],
-                    "responses": [response for _, response in interactions],
-                }
-                self._persist(cassete_dict)
-                self.dirty = False
-            return
-        if self.drop_unused_requests and len(self._played_interactions) < len(self._old_interactions):
-            cassete_dict = self._build_used_interactions_dict()
-            force = True
-        else:
-            cassete_dict = self._as_dict()
-        if force or self.dirty:
-            self._persist(cassete_dict)
+            interactions = self._rerecorded_interactions()
+            return {
+                "requests": [request for request, _ in interactions],
+                "responses": [response for _, response in interactions],
+            }
+        if self._drops_unused_requests():
+            return self._build_used_interactions_dict()
+        return self._as_dict()
+
+    def _save(self, force=False):
+        # Dropping unused requests changes the file even when nothing new was recorded.
+        if force or self.dirty or self._drops_unused_requests():
+            self._persist(self._cassette_dict_to_save())
             self.dirty = False
 
-    def _persist(self, cassette_dict):
+    def _prepare_cassette_dict(self, cassette_dict):
         if self._before_save_interaction:
             interactions = []
             for request, response in zip(cassette_dict["requests"], cassette_dict["responses"], strict=True):
@@ -459,7 +485,18 @@ class Cassette:
             }
         if self._metadata:
             cassette_dict = {**cassette_dict, "metadata": self._metadata}
-        self._persister.save_cassette(self._path, cassette_dict, serializer=self._serializer)
+        return cassette_dict
+
+    def serialize(self):
+        """Run save hooks and return the serialized cassette string without writing to disk."""
+        return serialize(self._prepare_cassette_dict(self._cassette_dict_to_save()), self._serializer)
+
+    def _persist(self, cassette_dict):
+        self._persister.save_cassette(
+            self._path,
+            self._prepare_cassette_dict(cassette_dict),
+            serializer=self._serializer,
+        )
 
     def _load(self):
         try:
