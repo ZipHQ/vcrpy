@@ -65,6 +65,7 @@ tests-niquests = [
     "niquests",
 ]
 tests-urllib3-1 = [
+    "advocate",
     "httpbin>=0.10.3",
     "pysocks",
     "pytest",
