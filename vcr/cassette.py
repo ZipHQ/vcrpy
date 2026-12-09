@@ -1,9 +1,11 @@
 import collections
 import collections.abc
 import contextlib
+import contextvars
 import copy
 import inspect
 import logging
+import threading
 from inspect import iscoroutinefunction
 
 import wrapt
@@ -540,6 +542,155 @@ class Cassette:
             if self.play_counts[index] == 0 or self.allow_playback_repeats:
                 return True
         return False
+
+
+class ContextCassette:
+    """Process-wide proxy cassette routing each request via a ContextVar.
+
+    Enter its patchers once (via ``install()`` or ``CassettePatcherBuilder``),
+    then bind a per-task or per-thread ``Cassette`` using ``use(cassette)`` or
+    the public ``context_var`` attribute (or supply a custom ``cassette_getter``).
+    When no cassette is active in the current context, ``is_active`` returns
+    ``False`` so patched HTTP clients pass requests straight through without
+    buffering.
+    """
+
+    def __init__(
+        self,
+        *,
+        context_var=None,
+        cassette_getter=None,
+        skip_patchers=("httplib",),
+        custom_patches=(),
+        patch_urllib3_globals=False,
+        path="ContextCassette",
+    ):
+        if context_var is not None and cassette_getter is not None:
+            raise ValueError("Pass either context_var or cassette_getter, not both.")
+        self._name = path
+        self.skip_patchers = validate_skip_patchers(skip_patchers)
+        self.custom_patches = tuple(custom_patches)
+        self.patch_urllib3_globals = patch_urllib3_globals
+        self._cassette_getter = cassette_getter
+        if cassette_getter is None:
+            self.context_var = (
+                context_var
+                if context_var is not None
+                else contextvars.ContextVar(f"vcr_context_cassette_{path}", default=None)
+            )
+        else:
+            self.context_var = None
+        self._install_lock = threading.Lock()
+        self._patch_stack = None
+
+    @property
+    def _patch_name(self):
+        # Stub classes are built once and outlive any one bound cassette.
+        return self._name
+
+    @property
+    def _path(self):
+        target = self.current()
+        return target._path if target is not None else self._name
+
+    @property
+    def path(self):
+        return self._path
+
+    def current(self):
+        """Return the active Cassette for the current thread/async context, or None."""
+        if self._cassette_getter is not None:
+            return self._cassette_getter()
+        return self.context_var.get()
+
+    def set(self, cassette):
+        """Bind ``cassette`` in the current context and return the ContextVar token."""
+        if self.context_var is None:
+            raise RuntimeError("Cannot call set() when ContextCassette uses a custom cassette_getter.")
+        return self.context_var.set(cassette)
+
+    def reset(self, token):
+        """Restore the previous context value using a token returned by ``set()``."""
+        if self.context_var is None:
+            raise RuntimeError("Cannot call reset() when ContextCassette uses a custom cassette_getter.")
+        self.context_var.reset(token)
+
+    @contextlib.contextmanager
+    def use(self, cassette):
+        """Context manager that binds ``cassette`` for the current thread/task."""
+        token = self.set(cassette)
+        try:
+            yield cassette
+        finally:
+            self.reset(token)
+
+    @property
+    def is_installed(self):
+        return self._patch_stack is not None
+
+    def install(self):
+        """Enter this cassette's HTTP client patchers once for the process. Idempotent."""
+        with self._install_lock:
+            if self._patch_stack is not None:
+                return
+            with contextlib.ExitStack() as stack:
+                for patcher in CassettePatcherBuilder(self).build():
+                    stack.enter_context(patcher)
+                self._patch_stack = stack.pop_all()
+
+    def uninstall(self):
+        """Undo ``install()``, restoring patched HTTP clients. Idempotent."""
+        with self._install_lock:
+            if self._patch_stack is None:
+                return
+            stack = self._patch_stack
+            self._patch_stack = None
+            stack.close()
+
+    @property
+    def is_active(self):
+        target = self.current()
+        return target is not None and bool(getattr(target, "is_active", True))
+
+    @property
+    def write_protected(self):
+        target = self.current()
+        return bool(target.write_protected) if target is not None else False
+
+    def can_play_response_for(self, request):
+        target = self.current()
+        return bool(target.can_play_response_for(request)) if target is not None else False
+
+    def play_response(self, request):
+        target = self.current()
+        if target is None:
+            raise RuntimeError("ContextCassette has no active cassette to play a response from.")
+        return target.play_response(request)
+
+    def filter_request(self, request):
+        target = self.current()
+        return target.filter_request(request) if target is not None else request
+
+    def append(self, request, response):
+        target = self.current()
+        if target is not None:
+            target.append(request, response)
+
+    def find_requests_with_most_matches(self, request):
+        target = self.current()
+        return target.find_requests_with_most_matches(request) if target is not None else []
+
+    def __len__(self):
+        target = self.current()
+        return len(target) if target is not None else 0
+
+    def __getattr__(self, name):
+        target = self.current()
+        if target is not None:
+            return getattr(target, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no active cassette for attribute {name!r}",
+        )
 
 
 def _hooks(hooks):
